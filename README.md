@@ -1,60 +1,100 @@
-# Outfitter — ArkInventory "script ran too long" Fix
+# Outfitter — Bug Fix Patch (Interface 120007)
 
-Patch for **Outfitter 12.0.0.4** (and likely later versions) that fixes a
-CPU timeout crash triggered when ArkInventory + ArkInventoryRules scan your
-bags while the `outfit()` category rule is active.
-
----
-
-## The Error
-
-```
-Interface/AddOns/ArkInventory/Core/ArkInventoryUtil.lua:17: ERROR>
-Interface/AddOns/Outfitter/OutfitterInventory.lua:183: script ran too long
-```
+Patch for **Outfitter 12.0.0.4** fixing three bugs found during a code audit
+against interface version 120007. One is a crash that affects every player;
+one is a logic error that corrupts item identity for items with a bonus ID of
+exactly zero; and one prevents WoW from loading the addon without "Load
+outdated addons" enabled.
 
 ---
 
-## Root Cause
+## Files Changed
 
-When ArkInventory refreshes your bag display it evaluates category rules for
-every item in your bags. Any rule using `outfit()` calls into Outfitter for
-each slot. The call chain looked like this:
-
-```
-ArkInventory scans item N
-  → boolean_outfit_outfitter()
-      → Outfitter:GetOutfitsUsingItem()
-          → for each outfit M: OutfitUsesItem()
-              → Outfitter:GetInventoryCache()   ← called once per outfit
-                  → Synchronize()              ← rescans ALL bags
-                      → GetBagItemInfo() per slot
-                          → C_Item.GetItemInfo()
-                              → fires GET_ITEM_INFO_RECEIVED
-                                  → Flush()    ← resets NeedsUpdate = true
-```
-
-`GET_ITEM_INFO_RECEIVED` triggers `InventoryCache:Flush()`, which sets
-`NeedsUpdate = true`. This means the next call to `GetInventoryCache()`
-inside the outfit loop triggers a **full bag rescan**, which fires more
-`GET_ITEM_INFO_RECEIVED` events. The result is roughly **O(items × outfits
-× items)** work per frame — easily thousands of full bag rescans — blowing
-through WoW's per-frame CPU limit.
+| File | Change |
+|---|---|
+| `Outfitter.toc` | Added `120007` to the Interface version list |
+| `OutfitterInventory.lua` | Fixed nil crash + BonusID zero-value coercion |
+| `OutfitterOutfits.lua` | Cache fix (see ArkInventory section below) |
+| `Outfitter.lua` | Cache fix (see ArkInventory section below) |
+| `Compat.lua` | Exposed `BuildVersion`; documented IS_WOW1002 state |
 
 ---
 
-## The Fix
+## Bug 1 — Crash: `attempt to compare nil with number` (OutfitterInventory.lua)
 
-`GetInventoryCache()` was being called once **per outfit per bag item**.
-It only needs to be called **once per item lookup**.
+**Severity:** High — crashes Outfitter for any basic item (herb, ore, gray
+gear, unenchanted gear, consumables) that has no bonus IDs in its item link.
 
-Two files are changed:
+**Location:** `Outfitter._ItemInfo:GetItemInfoFromLink`, around line 355.
 
-### `Outfitter.lua` — `GetOutfitsUsingItem`
+**Root cause:** Item links carry a variable number of colon-separated fields.
+Items without bonus IDs have fewer than 13 fields, so `itemCodes[13]` is nil.
+`tonumber(nil)` returns nil. The next line then does `if numBonusIDs > 0`
+which Lua throws as *"attempt to compare nil with number"*.
 
-Fetch the inventory cache a single time before the outfit loop, then pass it
-down to each `OutfitUsesItem` call.
+```diff
+- local numBonusIDs = tonumber(numBonusIDsString)
++ -- Guard: itemCodes[13] is nil for short item links (herbs, basic items, etc.)
++ local numBonusIDs = tonumber(numBonusIDsString) or 0
+```
 
+---
+
+## Bug 2 — Logic: bonus ID of `0` silently becomes `""` in item identity string (OutfitterInventory.lua)
+
+**Severity:** Medium — causes Outfitter to not recognise an item as the same
+item when its bonus ID is legitimately zero, which can break outfit matching.
+
+**Location:** Same function, the `BonusIDs` string construction line.
+
+**Root cause:** The original code uses `bonusID1 ~= 0` to decide whether to
+include the value. If the actual bonus ID stored in the link is `0`, this
+evaluates to false and writes `""` instead of `"0"`, producing a different
+string than a link that has no bonus IDs at all.
+
+```diff
+- self.BonusIDs = (numBonusIDsString ~= 0 and numBonusIDsString or "")
+-     ..":"..(bonusID1 ~= 0 and bonusID1 or "")
+-     ..":"..(bonusID2 ~= 0 and bonusID2 or "")
++ -- Use explicit nil checks so a real bonusID of 0 is preserved as "0" not ""
++ self.BonusIDs = (numBonusIDs ~= 0 and numBonusIDsString or "")
++     ..":"..(bonusID1 ~= nil and tostring(bonusID1) or "")
++     ..":"..(bonusID2 ~= nil and tostring(bonusID2) or "")
+```
+
+---
+
+## Bug 3 — TOC: addon flagged as outdated on 120007 (Outfitter.toc)
+
+**Severity:** Low — WoW marks the addon as outdated; it will not load for
+players who have not ticked "Load out of date AddOns" on the character
+select screen.
+
+```diff
+- ## Interface: 120001, 120005
++ ## Interface: 120001, 120005, 120007
+```
+
+---
+
+## ArkInventory "script ran too long" Fix
+
+If you use both Outfitter and ArkInventory with the `outfit()` category rule,
+a separate performance bug causes a "script ran too long" crash. The fix is
+also included in this patch.
+
+**Root cause:** `GetInventoryCache()` was called once per outfit per bag item
+during ArkInventory's scan. Each call could trigger a full bag rescan via
+`Synchronize()`, and `C_Item.GetItemInfo()` calls inside that rescan fired
+`GET_ITEM_INFO_RECEIVED` which reset `NeedsUpdate = true`, causing the next
+call to rebuild from scratch. The result was O(items × outfits × items)
+work per frame.
+
+**Fix:** Fetch the inventory cache once at the top of `GetOutfitsUsingItem`
+and pass it into each `OutfitUsesItem` call rather than re-fetching it for
+every outfit.
+
+`Outfitter.lua` — `GetOutfitsUsingItem`:
 ```diff
  function Outfitter:GetOutfitsUsingItem(pItemInfo)
  	local vFoundOutfits
@@ -66,22 +106,13 @@ down to each `OutfitUsesItem` call.
 +			if vOutfit:OutfitUsesItem(pItemInfo, vInventoryCache) then
 ```
 
-### `OutfitterOutfits.lua` — `_OutfitMethods:OutfitUsesItem` and `_OutfitMethodsEM:OutfitUsesItem`
-
-Accept the pre-fetched cache as an optional second parameter. Falls back to
-`GetInventoryCache()` when called without one, so any other callers are
-unaffected.
-
+`OutfitterOutfits.lua` — both `OutfitUsesItem` variants:
 ```diff
 -function Outfitter._OutfitMethods:OutfitUsesItem(pItemInfo)
--	if not pItemInfo then return false end
 -	local vInventoryCache = Outfitter:GetInventoryCache()
 +function Outfitter._OutfitMethods:OutfitUsesItem(pItemInfo, pInventoryCache)
-+	if not pItemInfo then return false end
 +	local vInventoryCache = pInventoryCache or Outfitter:GetInventoryCache()
-```
 
-```diff
 -function Outfitter._OutfitMethodsEM:OutfitUsesItem(pItemInfo)
 -	local vInventoryCache = Outfitter:GetInventoryCache()
 +function Outfitter._OutfitMethodsEM:OutfitUsesItem(pItemInfo, pInventoryCache)
@@ -92,35 +123,23 @@ unaffected.
 
 ## Installation
 
-Copy the two patched files into your Outfitter addon folder, replacing the
-originals:
+Copy these files into your Outfitter addon folder, replacing the originals:
 
 ```
-World of Warcraft/
-  _retail_/
-    Interface/
-      AddOns/
-        Outfitter/
-          Outfitter.lua          ← replace this
-          OutfitterOutfits.lua   ← replace this
+World of Warcraft/_retail_/Interface/AddOns/Outfitter/
+  Outfitter.toc
+  Outfitter.lua
+  OutfitterInventory.lua
+  OutfitterOutfits.lua
+  Compat.lua
 ```
 
-Reload your UI (`/reload`) and the error should be gone.
-
----
-
-## Affected Versions
-
-Confirmed against **Outfitter 12.0.0.4** (Interface 120001 / 120005).
-The bug is present in any version where `OutfitUsesItem` calls
-`GetInventoryCache()` unconditionally.
+Then `/reload` in-game.
 
 ---
 
 ## Upstream
 
-Please consider reporting this to the addon author so it can be fixed in a
-future release:
-
 - CurseForge: https://www.curseforge.com/wow/addons/outfitter
 - Author: John Stephen
+- Addon version audited: 12.0.0.4
